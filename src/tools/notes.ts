@@ -408,6 +408,17 @@ const writeNoteSchema = z
         'Content format for text notes. Use "markdown" to auto-convert markdown to HTML. ' +
           'Defaults to "html". Only applies in "replace"/"append" modes.'
       ),
+    expectedUtcDateModified: z
+      .string()
+      .optional()
+      .describe(
+        'Optional soft conflict check for "replace"/"append"/"edit" modes: pass the utcDateModified ' +
+          "you last saw from get_note. If the note's real utcDateModified no longer matches when this " +
+          'write runs, the write still proceeds (never blocked — other writers such as scheduled syncs ' +
+          'or Hermes should never be forced into a retry loop), but the response includes a ' +
+          '"conflictWarning" field naming the note and the modification window you may be clobbering, ' +
+          'so it can be surfaced to a human or checked against get_revisions. Omit this to skip the check.'
+      ),
     images: imagesFieldSchema,
     files: filesFieldSchema,
   })
@@ -800,6 +811,22 @@ export async function handleNoteTool(
         finalContent = await processFiles(client, parsed.noteId, finalContent, parsed.files);
       }
 
+      // Soft conflict check: never blocks the write (a scheduled sync job or another
+      // writer should never be forced into a retry loop), just surfaces a warning when
+      // the note changed under us since the caller last read it.
+      let conflictWarning: string | undefined;
+      if (parsed.expectedUtcDateModified !== undefined) {
+        const currentMeta = await client.getNote(parsed.noteId);
+        if (currentMeta.utcDateModified !== parsed.expectedUtcDateModified) {
+          conflictWarning =
+            `Note "${currentMeta.title}" (${parsed.noteId}) was modified at ` +
+            `${currentMeta.utcDateModified}, after the version you read (expected ` +
+            `${parsed.expectedUtcDateModified}). This write proceeded anyway — check ` +
+            'get_revisions on this note if the result looks wrong, since another writer ' +
+            '(a scheduled sync, Hermes, or a manual edit) may have changed it in between.';
+        }
+      }
+
       assertPlaceholdersResolved(finalContent);
       await client.updateNoteContent(parsed.noteId, finalContent);
 
@@ -815,7 +842,13 @@ export async function handleNoteTool(
           {
             type: 'text',
             text: JSON.stringify(
-              { success: true, noteId: parsed.noteId, mode: parsed.mode, url },
+              {
+                success: true,
+                noteId: parsed.noteId,
+                mode: parsed.mode,
+                url,
+                ...(conflictWarning ? { conflictWarning } : {}),
+              },
               null,
               2
             ),
